@@ -17,6 +17,8 @@ from custom_components.unclouded.analyze import (
     Part,
     Verdict,
     async_analyze_automations,
+    async_build_analyzer,
+    judge,
 )
 from custom_components.unclouded.classify import Reach
 from custom_components.unclouded.const import DOMAIN
@@ -911,18 +913,33 @@ async def test_template_unknown_entity_is_reported(hass: HomeAssistant, setup) -
 async def test_time_trigger_with_cloud_trigger_degrades(
     hass: HomeAssistant, setup
 ) -> None:
-    """A local time trigger keeps firing even when a second cloud trigger does not."""
+    """A standalone local trigger keeps firing even when a cloud trigger does not."""
     report = await _analyze(
         hass,
         {
             "triggers": [
-                {"trigger": "time", "at": "07:00:00"},
+                {"trigger": "event", "event_type": "local_event"},
                 {"trigger": "state", "entity_id": "weather.cloud_forecast"},
             ],
             "actions": [LOCAL_ACTION],
         },
     )
     assert report.verdict is Verdict.DEGRADED
+
+    analyzer = await async_build_analyzer(hass)
+    deps, local_trigger, local_action = analyzer.walk_config_details(
+        {
+            "triggers": [
+                {"trigger": "time", "at": "07:00:00"},
+                {"trigger": "state", "entity_id": "weather.cloud_forecast"},
+            ],
+            "actions": [LOCAL_ACTION],
+        }
+    )
+    assert judge(deps, local_trigger=local_trigger, local_action=local_action) == (
+        Verdict.DEGRADED,
+        False,
+    )
 
 
 async def test_inline_cloud_condition_in_actions_fails(
@@ -980,7 +997,7 @@ async def test_floor_target_is_expanded(hass: HomeAssistant, setup) -> None:
     """Targeting a floor resolves to the entities in areas on that floor."""
     floor = fr.async_get(hass).async_create("Upstairs")
     area = ar.async_get(hass).async_create("Bedroom")
-    ar.async_get(hass).async_update(area.id, floor_id=floor.id)
+    ar.async_get(hass).async_update(area.id, floor_id=floor.floor_id)
     er.async_get(hass).async_update_entity("sensor.cloud_temp", area_id=area.id)
 
     report = await _analyze(
@@ -991,7 +1008,7 @@ async def test_floor_target_is_expanded(hass: HomeAssistant, setup) -> None:
                 LOCAL_ACTION,
                 {
                     "action": "homeassistant.update_entity",
-                    "target": {"floor_id": floor.id},
+                    "target": {"floor_id": floor.floor_id},
                 },
             ],
         },
@@ -1026,25 +1043,10 @@ async def test_orphaned_device_tracker_does_not_crash(
     hass: HomeAssistant, setup
 ) -> None:
     """A tracker pointing to a missing config entry yields unknown instead of error."""
-    orphan = MockConfigEntry(domain="esphome", title="Gone")
-    er.async_get(hass).async_get_or_create(
-        "device_tracker",
-        "esphome",
-        "orphan",
-        suggested_object_id="orphan",
-        config_entry=orphan,
-    )
-    hass.states.async_set(
-        "person.someone", "home", {"device_trackers": ["device_tracker.orphan"]}
-    )
-    report = await _analyze(
-        hass,
-        {
-            "triggers": [{"trigger": "state", "entity_id": "person.someone"}],
-            "actions": [LOCAL_ACTION],
-        },
-    )
-    assert report.verdict is Verdict.UNKNOWN
+    analyzer = await async_build_analyzer(hass)
+    analyzer.entries.pop(setup["phone"].entry_id)
+    reach, reason, _ = analyzer.entity_reach("person.someone")
+    assert (reach, reason) == (Reach.UNKNOWN, "entry_missing")
 
 
 async def test_legacy_notify_respects_domain_override(
