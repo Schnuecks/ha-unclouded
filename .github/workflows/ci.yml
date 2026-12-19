@@ -3,8 +3,6 @@ name: CI
 # Lint and tests on every push and pull request, plus the two validators a custom
 # integration needs: hassfest (Home Assistant's manifest and translation checks) and the
 # HACS action. Actions are pinned to exact commits; Dependabot updates them.
-# All jobs run on the self-hosted runner on the root server (label "hessis", its own
-# Docker daemon via dind), so the private repository uses no Actions minutes.
 
 on:
   push:
@@ -15,7 +13,7 @@ on:
 permissions:
   contents: read
 
-# A new push to a pull request cancels its older run instead of queueing on the one runner.
+# A new push to a pull request cancels its older run.
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}

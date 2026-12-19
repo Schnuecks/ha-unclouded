@@ -251,3 +251,45 @@ async def test_apostrophe_is_dropped_like_in_host_names(hass: HomeAssistant) -> 
     )
     (match,) = (await _presence(hass)).matches
     assert match["tracker_name"] == "sams-phone"
+
+
+async def test_tts_only_automation_does_not_suggest_push_fallback(
+    hass: HomeAssistant,
+) -> None:
+    """A pure cloud TTS automation suggests local TTS, not push fallback."""
+    advice, _ = await _advice(
+        hass,
+        [
+            {
+                "triggers": [LOCAL],
+                "actions": [
+                    {"action": "tts.speak", "target": {"entity_id": "tts.speech"}}
+                ],
+            }
+        ],
+    )
+    assert "local_tts" in advice
+    assert "local_fallback" not in advice
+
+
+async def test_umlauts_and_filler_prefix_match_local_tracker(
+    hass: HomeAssistant,
+) -> None:
+    """German umlauts and leading filler words still match router host names."""
+    await _presence_setup(hass, ["iphone-joerg", "---"])
+    dr.async_get(hass).async_update_device(
+        er.async_get(hass).async_get("device_tracker.phone_alex").device_id,
+        name="Mein iPhone von Jörg",
+    )
+    (match,) = (await _presence(hass)).matches
+    assert match["tracker_name"] == "iphone-joerg"
+
+
+async def test_empty_phone_name_does_not_false_match(hass: HomeAssistant) -> None:
+    """A phone name consisting only of filler words does not match empty trackers."""
+    await _presence_setup(hass, ["---"])
+    dr.async_get(hass).async_update_device(
+        er.async_get(hass).async_get("device_tracker.phone_alex").device_id,
+        name="Mein",
+    )
+    assert (await _presence(hass)).matches == []

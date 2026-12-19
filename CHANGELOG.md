@@ -4,6 +4,39 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project uses [Semantic Versioning](https://semver.org/).
 
+## 1.0.1 - 2026-12-19
+
+### Fixed
+- Recognize `notify.send_message` and `tts.speak` target entities as notifications instead of
+  reporting `notify.send_message` as unknown or classifying cloud speech/notify entities as
+  functional failures.
+- Stop treating `script.turn_on` / `script.toggle` targets as local dependencies, so
+  cloud-only scripts are reported as failing just like direct script calls.
+- Detect template fallbacks per entity reference and distinguish `float(states(...))`
+  without a default from `| float(10)` / `float(..., 0)`; report unknown integrations read
+  in templates instead of skipping them.
+- Keep automations with local triggers or standalone local actions (such as `time` or
+  `persistent_notification.create`) from being marked as failing when combined with a cloud
+  trigger or action, treat inline conditions inside `actions` as conditions, resolve
+  `floor_id` and `label_id` targets, and require a genuinely local branch in `or`
+  conditions.
+- Prevent a `KeyError` when a person references an orphaned device tracker, and apply domain
+  overrides to legacy notify services without a config entry.
+- Preserve unconfirmed "now needs the internet" repair issues across integration reloads
+  (only removing them when Unclouded itself is removed).
+- Invalidate cached outage evaluations when classifications or overrides change, handle
+  instances without the `recorder` integration gracefully, accept naive ISO timestamps in
+  `unclouded/outages`, wait for closed probe sockets, cancel the startup probe on unload,
+  and cover restarts right after the grace window.
+- Improve router tracker matching for names with umlauts or leading filler words, avoid
+  false matches on empty names, and stop showing push-fallback advice for pure TTS
+  automations.
+- Guard `conversation_engine` against `None`, avoid name collisions with a pipeline called
+  `preferred`, and reuse one analyzer per WebSocket request.
+- Panel UI: fix expand/collapse arrows for Voice assistant and Real outages, clear previous
+  errors on refresh, guard against out-of-order reloads, list unknown legacy voice engines
+  under "Please decide", and localize the menu button label.
+
 ## 1.0.0 - 2026-11-07
 
 ### Added

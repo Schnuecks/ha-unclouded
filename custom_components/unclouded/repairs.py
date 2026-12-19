@@ -70,10 +70,10 @@ def _automation_link(report: AutomationReport) -> str:
     return f"[**{name}**](/config/automation/edit/{quote(report.config_id)})"
 
 
-def async_remove_issues(hass: HomeAssistant) -> None:
-    """Remove all issues of Unclouded."""
+def async_remove_issues(hass: HomeAssistant, *, include_changes: bool = True) -> None:
+    """Remove issues of Unclouded."""
     for domain, issue_id in list(ir.async_get(hass).issues):
-        if domain == DOMAIN:
+        if domain == DOMAIN and (include_changes or issue_id.startswith(_PREFIX)):
             ir.async_delete_issue(hass, DOMAIN, issue_id)
 
 
