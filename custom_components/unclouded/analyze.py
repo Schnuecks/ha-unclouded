@@ -546,9 +546,7 @@ class Analyzer:
             self._walk(branch, part, branch_deps, scripts)
             found.append(branch_deps)
         flat = [d for b in found for d in b]
-        if any(
-            all(d.reach in (Reach.LOCAL, Reach.INTERNAL) for d in b) for b in found
-        ):
+        if any(all(d.reach in (Reach.LOCAL, Reach.INTERNAL) for d in b) for b in found):
             flat = [
                 replace(d, alternative=True) if d.reach is Reach.CLOUD else d
                 for d in flat

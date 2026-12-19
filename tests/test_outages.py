@@ -157,9 +157,7 @@ async def test_evaluate_without_recorder_returns_empty(hass: HomeAssistant) -> N
     start = dt_util.utcnow() - timedelta(hours=1)
     end = start + timedelta(minutes=10)
     entries = await async_classify_entries(hass)
-    with patch(
-        "homeassistant.components.recorder.get_instance", side_effect=KeyError
-    ):
+    with patch("homeassistant.components.recorder.get_instance", side_effect=KeyError):
         result = await async_evaluate(hass, start, end, entries)
     assert result == {"entries": [], "restarts": []}
 

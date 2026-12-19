@@ -1003,9 +1003,7 @@ async def test_floor_target_is_expanded(hass: HomeAssistant, setup) -> None:
 async def test_label_target_is_expanded(hass: HomeAssistant, setup) -> None:
     """Targeting a label resolves to the entities carrying that label."""
     label = lr.async_get(hass).async_create("Critical")
-    er.async_get(hass).async_update_entity(
-        "sensor.cloud_temp", labels={label.label_id}
-    )
+    er.async_get(hass).async_update_entity("sensor.cloud_temp", labels={label.label_id})
 
     report = await _analyze(
         hass,
