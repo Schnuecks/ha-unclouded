@@ -7,6 +7,7 @@ explains why it matters and what to do.
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
@@ -65,11 +66,13 @@ def build_advice(
             # Push through the relay while local push is off.
             elif dep.reason == "mobile_app_push_relay":
                 found["local_push"].automations.append(report.entity_id)
-                found["local_push"].entries.append(dep.entry_id)
+                if dep.entry_id:
+                    found["local_push"].entries.append(dep.entry_id)
             # Presence from phones only arrives over the internet while away.
             elif dep.reason == "mobile_app_presence":
                 found["presence"].automations.append(report.entity_id)
-                found["presence"].entries.append(dep.entry_id)
+                if dep.entry_id:
+                    found["presence"].entries.append(dep.entry_id)
             # Spoken announcements through a cloud service.
             elif (
                 dep.part is Part.ACTION
@@ -88,8 +91,17 @@ def build_advice(
                 found["cloud_devices"].automations.append(report.entity_id)
                 found["cloud_devices"].entries.append(entry.entry_id)
 
-        # Automations that only tell someone, and only through the internet.
-        if report.only_notifications and report.verdict is Verdict.FAILS:
+        # Automations that only notify (not pure TTS), and only through the internet.
+        if (
+            report.only_notifications
+            and report.verdict is Verdict.FAILS
+            and any(
+                d.part is Part.ACTION
+                and d.notification
+                and not d.ref.startswith("tts.")
+                for d in report.dependencies
+            )
+        ):
             found["local_fallback"].automations.append(report.entity_id)
 
     # Integrations that already see devices in the home network.
@@ -120,15 +132,29 @@ def build_advice(
 
 # Words that do not tell phones apart: "iPhone von Andrea" is "iphone-andrea".
 _FILLER = {"von", "de", "der", "of", "the", "my", "mein", "meine", "la", "le", "di"}
+_UMLAUTS = str.maketrans({"ä": "ae", "ö": "oe", "ü": "ue", "ß": "ss"})
 
 
-def _split(name: str | None) -> list[str]:
+def _ascii(text: str, *, expand_umlauts: bool = False) -> str:
+    lowered = text.lower()
+    if expand_umlauts:
+        lowered = lowered.translate(_UMLAUTS)
+    normalized = unicodedata.normalize("NFKD", lowered)
+    return "".join(c for c in normalized if not unicodedata.combining(c))
+
+
+def _split(name: str | None, *, expand_umlauts: bool = False) -> list[str]:
     # Host names drop the apostrophe: "Sam's phone" is "sams-phone".
-    return re.findall(r"[a-z0-9]+", re.sub(r"['’]", "", (name or "").lower()))
+    cleaned = re.sub(r"['’]", "", name or "")
+    return re.findall(r"[a-z0-9]+", _ascii(cleaned, expand_umlauts=expand_umlauts))
 
 
-def _words(name: str | None) -> frozenset[str]:
-    return frozenset(w for w in _split(name) if w not in _FILLER)
+def _tokens(name: str | None, *, expand_umlauts: bool = False) -> list[str]:
+    return [w for w in _split(name, expand_umlauts=expand_umlauts) if w not in _FILLER]
+
+
+def _words(name: str | None, *, expand_umlauts: bool = False) -> frozenset[str]:
+    return frozenset(_tokens(name, expand_umlauts=expand_umlauts))
 
 
 def _local_trackers_for_phones(
@@ -166,17 +192,29 @@ def _local_trackers_for_phones(
             if phone is None or phone.platform != "mobile_app":
                 continue
             phone_name = device_name(phone) or phone.original_name or tracker
-            phone_words = _words(phone_name)
-            wanted = {phone_words}
-            if phone_words:
-                wanted.add(frozenset({_split(phone_name)[0]}) | _words(person.name))
+            wanted: set[frozenset[str]] = set()
+            for expand in (False, True):
+                tokens = _tokens(phone_name, expand_umlauts=expand)
+                if not tokens:
+                    continue
+                wanted.add(frozenset(tokens))
+                person_words = _words(person.name, expand_umlauts=expand)
+                if person_words:
+                    wanted.add(frozenset({tokens[0]}) | person_words)
+            if not wanted:
+                continue
             for candidate in local:
                 names = (
                     candidate.name,
                     candidate.original_name,
                     device_name(candidate),
                 )
-                if not any(_words(n) in wanted for n in names if n):
+                if not any(
+                    _words(n, expand_umlauts=expand) in wanted
+                    for n in names
+                    if n
+                    for expand in (False, True)
+                ):
                     continue
                 matches.append(
                     {

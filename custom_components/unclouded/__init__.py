@@ -81,14 +81,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
-    frontend.async_remove_panel(hass, PANEL_URL, warn_if_unknown=False)
-    async_remove_issues(hass)
     unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
-    hass.data.pop(WATCHER, None)
+    if unloaded:
+        frontend.async_remove_panel(hass, PANEL_URL, warn_if_unknown=False)
+        # Keep unconfirmed change issues across reloads; removing clears them.
+        async_remove_issues(hass, include_changes=False)
+        hass.data.pop(WATCHER, None)
     return unloaded
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Forget the remembered state when Unclouded is removed."""
+    async_remove_issues(hass, include_changes=True)
     await Baseline(hass).async_remove()
     await Watcher(hass).async_remove()

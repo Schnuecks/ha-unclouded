@@ -4,6 +4,7 @@
 const STRINGS = {
   en: {
     intro: "What keeps working in your Home Assistant when the internet is down.",
+    menu: "Menu",
     refresh: "Check again",
     section_loss: "Lose function or stop",
     section_notify: "Only lose their notifications",
@@ -49,8 +50,6 @@ const STRINGS = {
     adviceHint: "Suggestions worked out from your setup, the most useful first.",
     affects: "Concerns {n} automations",
     affects1: "Concerns 1 automation",
-    showAffected: "Show affected automations",
-    noAdvice: "Nothing to do. Well done.",
     advice_local_push_title: "Turn on local push",
     advice_local_push_why:
       "Notifications to {entries} go through a relay server on the internet. Without internet they do not arrive, not even while you are at home.",
@@ -128,7 +127,6 @@ const STRINGS = {
     savedOverride: "Saved. The automations have been checked again.",
     savedImportant: "Marked as important. If it needs the internet, it is listed under Settings → Repairs.",
     savedUnimportant: "No longer marked as important.",
-    none: "None.",
     part_trigger: "Trigger",
     part_condition: "Condition",
     part_action: "Action",
@@ -199,6 +197,7 @@ const STRINGS = {
   },
   de: {
     intro: "Was in deinem Home Assistant weiterläuft, wenn das Internet weg ist.",
+    menu: "Menü",
     refresh: "Neu prüfen",
     section_loss: "Verlieren Funktion oder fallen aus",
     section_notify: "Verlieren nur Benachrichtigungen",
@@ -242,8 +241,6 @@ const STRINGS = {
     adviceHint: "Vorschläge aus deiner Einrichtung, das Nützlichste zuerst.",
     affects: "Betrifft {n} Automationen",
     affects1: "Betrifft 1 Automation",
-    showAffected: "Betroffene Automationen zeigen",
-    noAdvice: "Nichts zu tun. Gut gemacht.",
     advice_local_push_title: "Lokalen Push einschalten",
     advice_local_push_why:
       "Benachrichtigungen an {entries} laufen über einen Relay-Server im Internet. Ohne Internet kommen sie nicht an, auch nicht, wenn du zu Hause bist.",
@@ -320,7 +317,6 @@ const STRINGS = {
     savedOverride: "Gespeichert. Die Automationen wurden neu bewertet.",
     savedImportant: "Als wichtig markiert. Braucht sie Internet, steht sie unter Einstellungen → Reparaturen.",
     savedUnimportant: "Nicht mehr als wichtig markiert.",
-    none: "Keine.",
     part_trigger: "Auslöser",
     part_condition: "Bedingung",
     part_action: "Aktion",
@@ -436,6 +432,7 @@ class UncloudedPanel extends HTMLElement {
     this._overrides = {};
     this._error = null;
     this._open = new Set();
+    this._loadSeq = 0;
   }
 
   set hass(hass) {
@@ -459,12 +456,14 @@ class UncloudedPanel extends HTMLElement {
   }
 
   async _load() {
+    const seq = ++this._loadSeq;
     try {
       const [automations, entries, outages] = await Promise.all([
         this._hass.callWS({ type: "unclouded/automations" }),
         this._hass.callWS({ type: "unclouded/entries" }),
         this._hass.callWS({ type: "unclouded/outages" }).catch(() => null),
       ]);
+      if (seq !== this._loadSeq) return;
       this._outages = outages;
       this._automations = automations.automations;
       this._advice = automations.advice || [];
@@ -473,6 +472,7 @@ class UncloudedPanel extends HTMLElement {
       this._overrides = entries.overrides || {};
       this._error = null;
     } catch (err) {
+      if (seq !== this._loadSeq) return;
       this._error = err.message || String(err);
     }
     this._render();
@@ -851,6 +851,15 @@ class UncloudedPanel extends HTMLElement {
       for (const d of a.dependencies)
         if (d.integration && (d.reach === "unknown" || this._overrides[`domain:${d.integration}`]))
           domains.add(d.integration);
+    for (const p of this._voice || [])
+      for (const s of p.stages || [])
+        if (
+          !s.entry_id &&
+          s.engine &&
+          !s.engine.includes(".") &&
+          (s.reach === "unknown" || this._overrides[`domain:${s.engine}`])
+        )
+          domains.add(s.engine);
     for (const domain of [...domains].sort())
       rows.push({
         key: `domain:${domain}`,
@@ -1057,9 +1066,9 @@ class UncloudedPanel extends HTMLElement {
     this.shadowRoot.innerHTML = `
       <style>${STYLE}</style>
       <header>
-        ${this._narrow ? `<button id="menu" class="icon" title="Menu">☰</button>` : ""}
+        ${this._narrow ? `<button id="menu" class="icon" title="${esc(t.menu)}" aria-label="${esc(t.menu)}">☰</button>` : ""}
         <h1>Unclouded</h1>
-        <button id="refresh" class="icon small" title="${esc(t.refresh)}">⟳</button>
+        <button id="refresh" class="icon small" title="${esc(t.refresh)}" aria-label="${esc(t.refresh)}">⟳</button>
       </header>
       <main>
         <p class="intro">${esc(t.intro)}</p>
@@ -1074,16 +1083,16 @@ class UncloudedPanel extends HTMLElement {
       this.dispatchEvent(new Event("hass-toggle-menu", { bubbles: true, composed: true }))
     );
     $("#refresh")?.addEventListener("click", () => {
+      this._error = null;
       this._automations = null;
       this._render();
       this._load();
     });
-    // In-page links would change the panel's URL; scroll instead.
     // Jump to the first automation of a kind; in-page links would change the URL.
     this.shadowRoot.querySelectorAll("button[data-jump]").forEach((el) =>
       el.addEventListener("click", () => {
         const row = this.shadowRoot
-          .querySelector(`[data-entity="${el.dataset.jump}"]`);
+          .querySelector(`[data-entity="${CSS.escape(el.dataset.jump)}"]`);
         row?.scrollIntoView({ behavior: "smooth", block: "center" });
         row?.classList.add("flash");
         setTimeout(() => row?.classList.remove("flash"), 1600);
@@ -1099,7 +1108,6 @@ class UncloudedPanel extends HTMLElement {
     });
     this.shadowRoot.querySelectorAll("button[data-important]").forEach((el) =>
       el.addEventListener("click", (e) => {
-        // The star sits in the summary; keep it from opening the details.
         e.preventDefault();
         e.stopPropagation();
         this._setImportant(el.dataset.important, !el.classList.contains("on"));
@@ -1172,10 +1180,9 @@ const STYLE = `
   select.choice.chosen { border-color: var(--primary-color); }
   .mine { font-size: 12px; color: var(--primary-color); margin-top: 2px; }
   .card.decide { border-color: var(--warning-color, #ff9800); }
-  .summary { font-size: 17px; line-height: 1.5; margin: 0; }
   .what p { line-height: 1.5; margin: 8px 0; }
-  .what > summary h2::before, .card > summary h2::before { content: "▸"; color: var(--secondary-text-color); }
-  .what[open] > summary h2::before { content: "▾"; }
+  details.card > summary h2::before { content: "▸"; color: var(--secondary-text-color); }
+  details.card[open] > summary h2::before { content: "▾"; }
   .actions { display: flex; justify-content: flex-end; }
   .actions button { font: inherit; padding: 6px 14px; border-radius: 6px; cursor: pointer;
     border: 1px solid var(--divider-color); background: transparent; color: var(--primary-color); }
@@ -1199,8 +1206,6 @@ const STYLE = `
   details.tech { margin: 4px 0 0 26px; font-size: 13px; }
   details.tech > summary { color: var(--secondary-text-color); }
   details.tech ul.deps { margin-left: 0; }
-  #entries > summary h2::before { content: "▸"; color: var(--secondary-text-color); }
-  #entries[open] > summary h2::before { content: "▾"; }
   ul.deps { margin: 6px 0 0 18px; font-size: 14px; }
   ul.deps li { padding: 4px 0; }
   .part { display: inline-block; min-width: 76px; color: var(--secondary-text-color); }
@@ -1215,7 +1220,6 @@ const STYLE = `
   .badge.cloud { color: var(--uc-fails); border-color: var(--uc-fails); }
   .badge.partial { color: var(--uc-degraded); border-color: var(--uc-degraded); }
   .badge.local, .badge.internal { color: var(--uc-works); border-color: var(--uc-works); }
-  .badge.note { color: var(--primary-color); border-color: var(--primary-color); }
   table { width: 100%; border-collapse: collapse; font-size: 14px; }
   td { padding: 6px 4px; border-top: 1px solid var(--divider-color); vertical-align: top; }
   td:nth-child(2) { white-space: nowrap; }

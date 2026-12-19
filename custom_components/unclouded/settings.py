@@ -74,4 +74,5 @@ def prune(settings: Settings, keys: Iterable[str]) -> None:
     for key in list(settings.overrides):
         if key.startswith("entry:") and key not in known:
             del settings.overrides[key]
-    settings.local_push &= {k.partition(":")[2] for k in known}
+    entry_ids = {k.removeprefix("entry:") for k in known if k.startswith("entry:")}
+    settings.local_push &= entry_ids

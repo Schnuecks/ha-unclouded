@@ -166,3 +166,19 @@ async def test_removing_unclouded_forgets(
     await hass.async_block_till_done()
     assert KEY not in hass_storage
     assert _issue(hass, met) is None
+
+
+async def test_reload_keeps_unconfirmed_change_issue(
+    hass: HomeAssistant, hass_storage: dict[str, Any]
+) -> None:
+    """Reloading Unclouded does not silently drop an unconfirmed change issue."""
+    met = MockConfigEntry(domain="met", title="Weather")
+    met.add_to_hass(hass)
+    _remember(hass_storage, {met.entry_id: "local"})
+    await _setup(hass)
+    assert _issue(hass, met) is not None
+
+    own = hass.config_entries.async_entries(DOMAIN)[0]
+    assert await hass.config_entries.async_reload(own.entry_id)
+    await hass.async_block_till_done()
+    assert _issue(hass, met) is not None

@@ -9,6 +9,7 @@ entities really became unavailable in that time.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -50,6 +51,8 @@ async def _reachable(host: str, port: int) -> bool:
     except OSError, TimeoutError:
         return False
     writer.close()
+    with contextlib.suppress(OSError):
+        await writer.wait_closed()
     return True
 
 
@@ -67,14 +70,22 @@ class Watcher:
         self._first_failure: datetime | None = None
         self._listeners: list[Callable[[], None]] = []
         self._results: dict[str, dict[str, Any]] = {}
+        self._results_sig: tuple[tuple[str, Reach], ...] = ()
 
     async def async_start(self) -> Callable[[], None]:
         """Load the outages and start checking; returns the function that stops it."""
         stored = await self._store.async_load() or {}
         self.outages = stored.get("outages", [])
         # An outage still open when Home Assistant stopped ends at the next check.
-        self.hass.async_create_task(self.async_check())
-        return async_track_time_interval(self.hass, self.async_check, CHECK_INTERVAL)
+        task = self.hass.async_create_task(self.async_check())
+        unsub = async_track_time_interval(self.hass, self.async_check, CHECK_INTERVAL)
+
+        def stop() -> None:
+            unsub()
+            if not task.done():
+                task.cancel()
+
+        return stop
 
     @callback
     def async_add_listener(self, listener: Callable[[], None]) -> Callable[[], None]:
@@ -123,8 +134,14 @@ class Watcher:
         self, start: datetime, end: datetime, entries: list[EntryReach]
     ) -> dict[str, Any]:
         """What happened to each config entry's entities during a period."""
+        sig = tuple((e.entry_id, e.reach) for e in entries)
+        if sig != self._results_sig:
+            self._results.clear()
+            self._results_sig = sig
         key = f"{start.isoformat()}|{end.isoformat()}"
         if key not in self._results:
+            if len(self._results) >= KEEP:
+                self._results.pop(next(iter(self._results)))
             self._results[key] = await async_evaluate(self.hass, start, end, entries)
         return self._results[key]
 
@@ -162,7 +179,7 @@ def _read(
                 # The table keeps times in UTC without a time zone.
                 select(RecorderRuns.start).where(
                     RecorderRuns.start >= _naive(start - RESTART_AFTER),
-                    RecorderRuns.start <= _naive(end + GRACE),
+                    RecorderRuns.start <= _naive(end + GRACE + RESTART_BEFORE),
                 )
             ).scalars()
         ]
@@ -189,7 +206,11 @@ async def async_evaluate(
     entity_ids = [e for ids in by_entry.values() for e in ids]
     if not entity_ids:
         return {"entries": [], "restarts": []}
-    states, restarts = await get_instance(hass).async_add_executor_job(
+    try:
+        recorder = get_instance(hass)
+    except KeyError:
+        return {"entries": [], "restarts": []}
+    states, restarts = await recorder.async_add_executor_job(
         partial(_read, hass, start, end, entity_ids)
     )
 

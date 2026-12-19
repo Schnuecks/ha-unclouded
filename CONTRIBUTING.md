@@ -43,6 +43,10 @@ The pull request template has a short checklist for this.
 | `custom_components/unclouded/classify.py` | How each config entry connects; rules for integrations whose `iot_class` is not enough |
 | `custom_components/unclouded/analyze.py` | Following automations, scripts, scenes and helpers to the integrations behind them |
 | `custom_components/unclouded/advice.py` | What the user can do about it |
+| `custom_components/unclouded/voice.py` | Checking Assist voice pipelines and satellites |
+| `custom_components/unclouded/outages.py` | Internet outage watcher and recorder comparison |
+| `custom_components/unclouded/binary_sensor.py` | Internet connectivity binary sensor |
+| `custom_components/unclouded/push.py` | Detecting Companion App local push channels |
 | `custom_components/unclouded/repairs.py` | Repair issues for important automations |
 | `custom_components/unclouded/changes.py` | Noticing integrations that need more of the internet than before |
 | `custom_components/unclouded/settings.py` | The user's choices, stored in the config entry |

@@ -72,11 +72,12 @@ def _conversation(analyzer: Analyzer, engine: str, local_first: bool) -> Stage:
     return Stage("conversation", engine, reach, reason, entry_id)
 
 
-def _satellites(hass: HomeAssistant) -> dict[str, list[str]]:
-    """Device names by the pipeline they use, preferred under PREFERRED."""
+def _satellites(hass: HomeAssistant) -> tuple[list[str], dict[str, list[str]]]:
+    """Device names following the preferred pipeline and by explicit pipeline name."""
     ent_reg = er.async_get(hass)
     dev_reg = dr.async_get(hass)
-    result: dict[str, list[str]] = {}
+    preferred: list[str] = []
+    by_name: dict[str, list[str]] = {}
     for entry in ent_reg.entities.values():
         if entry.domain != "select" or not entry.unique_id.endswith("-pipeline"):
             continue
@@ -84,19 +85,24 @@ def _satellites(hass: HomeAssistant) -> dict[str, list[str]]:
             continue
         device = dev_reg.async_get(entry.device_id) if entry.device_id else None
         name = (device and (device.name_by_user or device.name)) or state.name
-        result.setdefault(state.state, []).append(name)
-    return result
+        if state.state == PREFERRED:
+            preferred.append(name)
+        else:
+            by_name.setdefault(state.state, []).append(name)
+    return preferred, by_name
 
 
-async def async_analyze_voice(hass: HomeAssistant) -> list[PipelineReport]:
+async def async_analyze_voice(
+    hass: HomeAssistant, analyzer: Analyzer | None = None
+) -> list[PipelineReport]:
     """Analyze every Assist pipeline of this instance."""
     # Read by its key: importing the voice assistant would load all of it.
     if (data := hass.data.get(ASSIST_PIPELINE)) is None:
         return []
     store = data.pipeline_store
     preferred = store.async_get_preferred_item()
-    analyzer = await async_build_analyzer(hass)
-    satellites = _satellites(hass)
+    analyzer = analyzer or await async_build_analyzer(hass)
+    preferred_satellites, satellites = _satellites(hass)
 
     reports = []
     for pipeline in store.data.values():
@@ -117,13 +123,14 @@ async def async_analyze_voice(hass: HomeAssistant) -> list[PipelineReport]:
                     *_engine_reach(analyzer, pipeline.stt_engine),
                 )
             )
-        stages.append(
-            _conversation(
-                analyzer,
-                pipeline.conversation_engine,
-                bool(getattr(pipeline, "prefer_local_intents", False)),
+        if pipeline.conversation_engine:
+            stages.append(
+                _conversation(
+                    analyzer,
+                    pipeline.conversation_engine,
+                    bool(getattr(pipeline, "prefer_local_intents", False)),
+                )
             )
-        )
         if pipeline.tts_engine:
             stages.append(
                 Stage(
@@ -133,10 +140,14 @@ async def async_analyze_voice(hass: HomeAssistant) -> list[PipelineReport]:
                 )
             )
         is_preferred = pipeline.id == preferred
-        users = satellites.get(pipeline.name, [])
+        users = list(satellites.get(pipeline.name, []))
         if is_preferred:
-            users = users + satellites.get(PREFERRED, [])
-        reach = worst((s.reach, s.reason, s.entry_id) for s in stages)[0]
+            users.extend(preferred_satellites)
+        reach = (
+            worst((s.reach, s.reason, s.entry_id) for s in stages)[0]
+            if stages
+            else Reach.UNKNOWN
+        )
         reports.append(
             PipelineReport(
                 id=pipeline.id,

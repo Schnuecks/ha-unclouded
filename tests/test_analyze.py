@@ -8,6 +8,8 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import floor_registry as fr
+from homeassistant.helpers import label_registry as lr
 from homeassistant.setup import async_setup_component
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
@@ -712,3 +714,357 @@ async def test_or_condition_with_only_cloud_fails(hass: HomeAssistant, setup) ->
         },
     )
     assert report.verdict is Verdict.FAILS
+
+
+async def test_notify_send_message_local_works(hass: HomeAssistant, setup) -> None:
+    """notify.send_message checks its target entity instead of reporting unknown."""
+    er.async_get(hass).async_get_or_create(
+        "notify",
+        "esphome",
+        "local_msg",
+        suggested_object_id="local_msg",
+        config_entry=setup["local"],
+    )
+    report = await _analyze(
+        hass,
+        {
+            "triggers": [LOCAL_TRIGGER],
+            "actions": [
+                {
+                    "action": "notify.send_message",
+                    "target": {"entity_id": "notify.local_msg"},
+                    "data": {"message": "Hi"},
+                }
+            ],
+        },
+    )
+    assert report.verdict is Verdict.WORKS
+
+
+async def test_notify_send_message_cloud_is_notification(
+    hass: HomeAssistant, setup
+) -> None:
+    """notify.send_message targeting a cloud notify entity only loses notifications."""
+    er.async_get(hass).async_get_or_create(
+        "notify",
+        "met",
+        "cloud_msg",
+        suggested_object_id="cloud_msg",
+        config_entry=setup["cloud"],
+    )
+    report = await _analyze(
+        hass,
+        {
+            "triggers": [LOCAL_TRIGGER],
+            "actions": [
+                LOCAL_ACTION,
+                {
+                    "action": "notify.send_message",
+                    "target": {"entity_id": "notify.cloud_msg"},
+                    "data": {"message": "Hi"},
+                },
+            ],
+        },
+    )
+    assert report.verdict is Verdict.DEGRADED
+    assert report.only_notifications
+
+
+async def test_tts_speak_counts_as_notification(hass: HomeAssistant, setup) -> None:
+    """tts.speak targeting a cloud TTS entity only loses notifications."""
+    er.async_get(hass).async_get_or_create(
+        "tts",
+        "met",
+        "cloud_speech",
+        suggested_object_id="cloud_speech",
+        config_entry=setup["cloud"],
+    )
+    report = await _analyze(
+        hass,
+        {
+            "triggers": [LOCAL_TRIGGER],
+            "actions": [
+                LOCAL_ACTION,
+                {
+                    "action": "tts.speak",
+                    "target": {"entity_id": "tts.cloud_speech"},
+                    "data": {"message": "Hi"},
+                },
+            ],
+        },
+    )
+    assert report.verdict is Verdict.DEGRADED
+    assert report.only_notifications
+
+
+async def test_script_turn_on_pure_cloud_fails(hass: HomeAssistant, setup) -> None:
+    """Starting a cloud-only script via script.turn_on still fails."""
+    report = await _analyze(
+        hass,
+        {
+            "triggers": [LOCAL_TRIGGER],
+            "actions": [
+                {
+                    "action": "script.turn_on",
+                    "target": {"entity_id": "script.tell"},
+                }
+            ],
+        },
+        scripts={"tell": {"sequence": [{"action": "notify.pushover"}]}},
+    )
+    assert report.verdict is Verdict.FAILS
+    assert report.only_notifications
+
+
+async def test_template_float_function_without_fallback_fails(
+    hass: HomeAssistant, setup
+) -> None:
+    """float(states(...)) without a default argument is not a substitute."""
+    report = await _analyze(
+        hass,
+        {
+            "triggers": [LOCAL_TRIGGER],
+            "conditions": [
+                {
+                    "condition": "template",
+                    "value_template": "{{ float(states('sensor.cloud_temp')) > 3 }}",
+                }
+            ],
+            "actions": [LOCAL_ACTION],
+        },
+    )
+    assert report.verdict is Verdict.FAILS
+    (dep,) = [d for d in report.dependencies if d.kind == "template"]
+    assert not dep.substitute
+
+
+async def test_template_float_function_with_fallback_degrades(
+    hass: HomeAssistant, setup
+) -> None:
+    """float(states(...), 0) has a fallback value."""
+    report = await _analyze(
+        hass,
+        {
+            "triggers": [LOCAL_TRIGGER],
+            "conditions": [
+                {
+                    "condition": "template",
+                    "value_template": "{{ float(states('sensor.cloud_temp'), 0) > 3 }}",
+                }
+            ],
+            "actions": [LOCAL_ACTION],
+        },
+    )
+    assert report.verdict is Verdict.DEGRADED
+    (dep,) = [d for d in report.dependencies if d.kind == "template"]
+    assert dep.substitute
+
+
+async def test_template_mixed_fallback_checks_per_entity(
+    hass: HomeAssistant, setup
+) -> None:
+    """A fallback on a local entity does not mark a cloud entity as substituted."""
+    report = await _analyze(
+        hass,
+        {
+            "triggers": [LOCAL_TRIGGER],
+            "conditions": [
+                {
+                    "condition": "template",
+                    "value_template": (
+                        "{{ states('sensor.local_temp') | float(0) "
+                        "+ states('sensor.cloud_temp') | float > 3 }}"
+                    ),
+                }
+            ],
+            "actions": [LOCAL_ACTION],
+        },
+    )
+    assert report.verdict is Verdict.FAILS
+    (dep,) = [d for d in report.dependencies if d.kind == "template"]
+    assert not dep.substitute
+
+
+async def test_template_unknown_entity_is_reported(hass: HomeAssistant, setup) -> None:
+    """Templates reading an unknown integration produce an unknown verdict."""
+    er.async_get(hass).async_get_or_create(
+        "sensor", "custom_thing", "m", suggested_object_id="mystery"
+    )
+    report = await _analyze(
+        hass,
+        {
+            "triggers": [LOCAL_TRIGGER],
+            "conditions": [
+                {
+                    "condition": "template",
+                    "value_template": "{{ states('sensor.mystery') == 'on' }}",
+                }
+            ],
+            "actions": [LOCAL_ACTION],
+        },
+    )
+    assert report.verdict is Verdict.UNKNOWN
+    (dep,) = [d for d in report.dependencies if d.kind == "template"]
+    assert (dep.ref, dep.integration) == ("sensor.mystery", "custom_thing")
+
+
+async def test_time_trigger_with_cloud_trigger_degrades(
+    hass: HomeAssistant, setup
+) -> None:
+    """A local time trigger keeps firing even when a second cloud trigger does not."""
+    report = await _analyze(
+        hass,
+        {
+            "triggers": [
+                {"trigger": "time", "at": "07:00:00"},
+                {"trigger": "state", "entity_id": "weather.cloud_forecast"},
+            ],
+            "actions": [LOCAL_ACTION],
+        },
+    )
+    assert report.verdict is Verdict.DEGRADED
+
+
+async def test_inline_cloud_condition_in_actions_fails(
+    hass: HomeAssistant, setup
+) -> None:
+    """An inline condition inside actions stops the run if its cloud entity is gone."""
+    report = await _analyze(
+        hass,
+        {
+            "triggers": [LOCAL_TRIGGER],
+            "actions": [
+                {"condition": "state", "entity_id": "sensor.cloud_temp", "state": "1"},
+                LOCAL_ACTION,
+            ],
+        },
+    )
+    assert report.verdict is Verdict.FAILS
+
+
+async def test_or_condition_with_unknown_branch_still_fails(
+    hass: HomeAssistant, setup
+) -> None:
+    """An unknown branch does not guarantee a local alternative in an or condition."""
+    er.async_get(hass).async_get_or_create(
+        "sensor", "custom_thing", "u", suggested_object_id="unknown_sensor"
+    )
+    report = await _analyze(
+        hass,
+        {
+            "triggers": [LOCAL_TRIGGER],
+            "conditions": [
+                {
+                    "condition": "or",
+                    "conditions": [
+                        {
+                            "condition": "state",
+                            "entity_id": "sensor.cloud_temp",
+                            "state": "1",
+                        },
+                        {
+                            "condition": "state",
+                            "entity_id": "sensor.unknown_sensor",
+                            "state": "1",
+                        },
+                    ],
+                }
+            ],
+            "actions": [LOCAL_ACTION],
+        },
+    )
+    assert report.verdict is Verdict.FAILS
+
+
+async def test_floor_target_is_expanded(hass: HomeAssistant, setup) -> None:
+    """Targeting a floor resolves to the entities in areas on that floor."""
+    floor = fr.async_get(hass).async_create("Upstairs")
+    area = ar.async_get(hass).async_create("Bedroom")
+    ar.async_get(hass).async_update(area.id, floor_id=floor.id)
+    er.async_get(hass).async_update_entity("sensor.cloud_temp", area_id=area.id)
+
+    report = await _analyze(
+        hass,
+        {
+            "triggers": [LOCAL_TRIGGER],
+            "actions": [
+                LOCAL_ACTION,
+                {
+                    "action": "homeassistant.update_entity",
+                    "target": {"floor_id": floor.id},
+                },
+            ],
+        },
+    )
+    assert report.verdict is Verdict.DEGRADED
+    assert "sensor.cloud_temp" in {d.ref for d in report.dependencies}
+
+
+async def test_label_target_is_expanded(hass: HomeAssistant, setup) -> None:
+    """Targeting a label resolves to the entities carrying that label."""
+    label = lr.async_get(hass).async_create("Critical")
+    er.async_get(hass).async_update_entity(
+        "sensor.cloud_temp", labels={label.label_id}
+    )
+
+    report = await _analyze(
+        hass,
+        {
+            "triggers": [LOCAL_TRIGGER],
+            "actions": [
+                LOCAL_ACTION,
+                {
+                    "action": "homeassistant.update_entity",
+                    "target": {"label_id": label.label_id},
+                },
+            ],
+        },
+    )
+    assert report.verdict is Verdict.DEGRADED
+    assert "sensor.cloud_temp" in {d.ref for d in report.dependencies}
+
+
+async def test_orphaned_device_tracker_does_not_crash(
+    hass: HomeAssistant, setup
+) -> None:
+    """A tracker pointing to a missing config entry yields unknown instead of error."""
+    orphan = MockConfigEntry(domain="esphome", title="Gone")
+    er.async_get(hass).async_get_or_create(
+        "device_tracker",
+        "esphome",
+        "orphan",
+        suggested_object_id="orphan",
+        config_entry=orphan,
+    )
+    hass.states.async_set(
+        "person.someone", "home", {"device_trackers": ["device_tracker.orphan"]}
+    )
+    report = await _analyze(
+        hass,
+        {
+            "triggers": [{"trigger": "state", "entity_id": "person.someone"}],
+            "actions": [LOCAL_ACTION],
+        },
+    )
+    assert report.verdict is Verdict.UNKNOWN
+
+
+async def test_legacy_notify_respects_domain_override(
+    hass: HomeAssistant, setup
+) -> None:
+    """A legacy notify service without config entry uses domain overrides."""
+
+    class Service:
+        _service_name = "custom_bell"
+        registered_targets: dict = {}
+
+    hass.data.setdefault(NOTIFY_SERVICES, {})["custom_notify"] = [Service()]
+    unclouded = MockConfigEntry(
+        domain=DOMAIN, options={"overrides": {"domain:custom_notify": "local"}}
+    )
+    unclouded.add_to_hass(hass)
+    report = await _analyze(
+        hass,
+        {"triggers": [LOCAL_TRIGGER], "actions": [{"action": "notify.custom_bell"}]},
+    )
+    assert report.verdict is Verdict.WORKS

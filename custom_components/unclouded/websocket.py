@@ -11,7 +11,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.util import dt as dt_util
 
 from .advice import build_advice
-from .analyze import async_analyze_automations
+from .analyze import async_analyze_automations, async_build_analyzer
 from .classify import async_can_override, async_classify_entries
 from .const import DOMAIN, WATCHER
 from .push import async_record_local_push
@@ -63,14 +63,17 @@ async def ws_automations(
 ) -> None:
     """Return the verdict for every automation and what the user can do."""
     async_record_local_push(hass)
-    reports = await async_analyze_automations(hass)
-    entries = await async_classify_entries(hass, async_get_settings(hass).overrides)
+    analyzer = await async_build_analyzer(hass)
+    reports = await async_analyze_automations(hass, analyzer=analyzer)
+    entries = list(analyzer.entries.values())
     connection.send_result(
         msg["id"],
         {
             "automations": [asdict(r) for r in reports],
             "advice": [asdict(a) for a in build_advice(hass, reports, entries)],
-            "voice": [asdict(p) for p in await async_analyze_voice(hass)],
+            "voice": [
+                asdict(p) for p in await async_analyze_voice(hass, analyzer=analyzer)
+            ],
         },
     )
 
@@ -94,12 +97,23 @@ async def ws_outages(
         return
     entries = await async_classify_entries(hass, async_get_settings(hass).overrides)
     periods = [(o["start"], o["end"]) for o in watcher.outages if o["end"]][-3:]
-    if "start" in msg and "end" in msg:
+    if "start" in msg or "end" in msg:
+        if "start" not in msg or "end" not in msg:
+            connection.send_error(msg["id"], "invalid_period", "Invalid period")
+            return
         periods = [(msg["start"], msg["end"])]
     evaluated = []
     for start, end in reversed(periods):
         start_dt, end_dt = dt_util.parse_datetime(start), dt_util.parse_datetime(end)
-        if start_dt is None or end_dt is None or end_dt <= start_dt:
+        if start_dt is None or end_dt is None:
+            connection.send_error(msg["id"], "invalid_period", "Invalid period")
+            return
+        if start_dt.tzinfo is None:
+            start_dt = start_dt.replace(tzinfo=dt_util.get_default_time_zone())
+        if end_dt.tzinfo is None:
+            end_dt = end_dt.replace(tzinfo=dt_util.get_default_time_zone())
+        start_dt, end_dt = dt_util.as_utc(start_dt), dt_util.as_utc(end_dt)
+        if end_dt <= start_dt:
             connection.send_error(msg["id"], "invalid_period", "Invalid period")
             return
         evaluated.append(

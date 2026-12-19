@@ -83,8 +83,10 @@ _TEMPLATE_REFS = re.compile(
     r"\(\s*['\"]([a-z_]+\.[a-z0-9_]+)['\"]"
     r"|states\.([a-z_]+\.[a-z0-9_]+)"
 )
-# A value used in place of one that cannot be read, e.g. float(10) or default(0).
-_FALLBACK = re.compile(r"\b(?:float|int)\(\s*[^)\s]|\bdefault\(|\|\s*d\(")
+# Value used in place of one that cannot be read: a pipe filter like | float(10),
+# | int(0), | default(0), | d(0), or a two-argument call like float(states(...), 10).
+_PIPE_FALLBACK = re.compile(r"\|\s*(?:(?:float|int)\(\s*[^)\s]|(?:default|d)\()")
+_FUNC_WRAPPER = re.compile(r"\b(?:float|int)\(\s*$")
 # The script component keeps its entities under its domain, without a typed key.
 SCRIPTS = "script"
 _TOP_LEVEL = {
@@ -308,7 +310,11 @@ class Analyzer:
 
     def _tracker_reach(self, entity_id: str, seen: frozenset[str]) -> Source:
         reach, reason, entry_id = self.entity_reach(entity_id, seen)
-        if entry_id and self.entries[entry_id].domain == "mobile_app":
+        if (
+            entry_id
+            and (entry := self.entries.get(entry_id)) is not None
+            and entry.domain == "mobile_app"
+        ):
             # The phone reports its position over the internet while away.
             return Reach.PARTIAL, "mobile_app_presence", entry_id
         return reach, reason, entry_id
@@ -330,6 +336,25 @@ class Analyzer:
                     result.add(entry.entity_id)
         return result
 
+    def floor_entities(self, floor_id: str) -> set[str]:
+        """Entities on a floor, through the areas on that floor."""
+        result: set[str] = set()
+        for area in ar.async_entries_for_floor(self.area_reg, floor_id):
+            result.update(self.area_entities(area.id))
+        return result
+
+    def label_entities(self, label_id: str) -> set[str]:
+        """Entities carrying a label directly, via their device or via their area."""
+        result = {
+            e.entity_id for e in er.async_entries_for_label(self.ent_reg, label_id)
+        }
+        for device in dr.async_entries_for_label(self.dev_reg, label_id):
+            for entry in er.async_entries_for_device(self.ent_reg, device.id):
+                result.add(entry.entity_id)
+        for area in ar.async_entries_for_label(self.area_reg, label_id):
+            result.update(self.area_entities(area.id))
+        return result
+
     # --- actions --------------------------------------------------------------
 
     def action_reach(self, action: str) -> tuple[Reach, str, str | None, bool] | None:
@@ -337,6 +362,9 @@ class Analyzer:
         domain, _, name = action.partition(".")
         notification = domain in _NOTIFY_DOMAINS
         if domain == "notify":
+            if name == "send_message":
+                # Targets notify.* entities, which are checked individually.
+                return None
             reach, reason, entry_id = self._notify_reach(name)
             return reach, reason, entry_id, True
         # Actions of integrations with config entries, e.g. pushover or a cloud AI.
@@ -358,11 +386,12 @@ class Analyzer:
                 if "push_url" in app_data:
                     return Reach.CLOUD, "mobile_app_push_relay", entry.entry_id
                 return Reach.UNKNOWN, "mobile_app_no_push", entry.entry_id
+        if name == "persistent_notification":
+            return Reach.INTERNAL, "iot_class_calculated", None
         if domain := self._legacy_notify_owner(name):
             if entries := self.hass.config_entries.async_entries(domain):
                 return worst(self._entry(e.entry_id) for e in entries)
-            reach, reason = reach_from_iot_class(self.iot_classes.get(domain))
-            return reach, reason, None
+            return self.integration_reach(domain)
         # Newer integrations offer notify entities.
         if entry := self.ent_reg.async_get(f"notify.{name}"):
             return self.entity_reach(entry.entity_id)
@@ -390,34 +419,89 @@ class Analyzer:
 
     def walk_config(self, config: dict[str, Any]) -> list[Dependency]:
         """Collect the dependencies of an automation configuration."""
-        deps: list[Dependency] = []
-        for key, part in _TOP_LEVEL.items():
-            if key in config:
-                self._walk(config[key], part, deps, set())
+        deps, _, _ = self.walk_config_details(config)
         return deps
 
+    def walk_config_details(
+        self, config: dict[str, Any]
+    ) -> tuple[list[Dependency], bool, bool]:
+        """Collect dependencies plus standalone local triggers and actions."""
+        deps: list[Dependency] = []
+        local_trigger = False
+        local_action = False
+        for key, part in _TOP_LEVEL.items():
+            if key not in config:
+                continue
+            section = config[key]
+            items = section if isinstance(section, list) else [section]
+            for item in items:
+                before = len(deps)
+                self._walk(item, part, deps, set())
+                if (
+                    part is Part.TRIGGER
+                    and isinstance(item, dict)
+                    and len(deps) == before
+                ):
+                    local_trigger = True
+                elif (
+                    part is Part.ACTION
+                    and isinstance(item, dict)
+                    and len(deps) == before
+                    and self._is_local_standalone_action(item)
+                ):
+                    local_action = True
+        return deps, local_trigger, local_action
+
+    def _is_local_standalone_action(self, node: dict[str, Any]) -> bool:
+        """Whether an action without entity/entry deps still acts locally."""
+        action = node.get("action", node.get("service"))
+        if not isinstance(action, str) or "{" in action:
+            return False
+        domain = action.partition(".")[0]
+        if domain in (*_NOTIFY_DOMAINS, "script"):
+            return False
+        return not any(
+            k in node or (isinstance(node.get("target"), dict) and k in node["target"])
+            for k in ("entity_id", "device_id", "area_id", "floor_id", "label_id")
+        )
+
     def _walk(
-        self, node: Any, part: Part, deps: list[Dependency], scripts: set[str]
+        self,
+        node: Any,
+        part: Part,
+        deps: list[Dependency],
+        scripts: set[str],
+        step_action: str | None = None,
     ) -> None:
         if isinstance(node, list):
             for item in node:
-                self._walk(item, part, deps, scripts)
+                self._walk(item, part, deps, scripts, step_action)
             return
         if not isinstance(node, dict):
             return
+
+        # An inline condition inside an action sequence stops the run if it fails.
+        if (
+            part is Part.ACTION
+            and "condition" in node
+            and "action" not in node
+            and "service" not in node
+        ):
+            part = Part.CONDITION
 
         if node.get("condition") == "or" and isinstance(node.get("conditions"), list):
             self._walk_or(node["conditions"], part, deps, scripts)
             return
 
         action = node.get("action", node.get("service"))
+        current_action = action if isinstance(action, str) else step_action
         if isinstance(action, str) and "{" not in action:
             self._add_action(action, node, part, deps, scripts)
 
         for key, value in node.items():
             if key == "entity_id":
                 for entity_id in _as_list(value):
-                    self._add_entity(entity_id, part, deps, scripts)
+                    self._add_entity(entity_id, part, deps, scripts, current_action)
             elif key == "device_id":
                 for device_id in _as_list(value):
                     reach, reason, entry_id = self.device_reach(device_id)
@@ -429,13 +513,22 @@ class Analyzer:
                 refs = list(value) if isinstance(value, (dict, list)) else []
                 for entity_id in refs:
                     if isinstance(entity_id, str) and valid_entity_id(entity_id):
-                        self._add_entity(entity_id, part, deps, scripts)
+                        self._add_entity(entity_id, part, deps, scripts, current_action)
             elif key == "area_id":
                 for area_id in _as_list(value):
                     for entity_id in sorted(self.area_entities(area_id)):
-                        self._add_entity(entity_id, part, deps, scripts)
+                        self._add_entity(entity_id, part, deps, scripts, current_action)
+            elif key == "floor_id":
+                for floor_id in _as_list(value):
+                    for entity_id in sorted(self.floor_entities(floor_id)):
+                        self._add_entity(entity_id, part, deps, scripts, current_action)
+            elif key == "label_id":
+                for label_id in _as_list(value):
+                    for entity_id in sorted(self.label_entities(label_id)):
+                        self._add_entity(entity_id, part, deps, scripts, current_action)
             elif isinstance(value, (dict, list)):
-                self._walk(value, part, deps, scripts)
+                child_action = current_action if key in ("target", "data") else None
+                self._walk(value, part, deps, scripts, child_action)
             elif isinstance(value, str) and ("{{" in value or "{%" in value):
                 self._add_template(value, part, deps)
 
@@ -453,23 +546,55 @@ class Analyzer:
             self._walk(branch, part, branch_deps, scripts)
             found.append(branch_deps)
         flat = [d for b in found for d in b]
-        if any(all(d.reach is not Reach.CLOUD for d in b) for b in found):
+        if any(
+            all(d.reach in (Reach.LOCAL, Reach.INTERNAL) for d in b) for b in found
+        ):
             flat = [
                 replace(d, alternative=True) if d.reach is Reach.CLOUD else d
                 for d in flat
             ]
         deps.extend(flat)
 
+    @staticmethod
+    def _has_fallback(template: str, match: re.Match[str], next_start: int) -> bool:
+        """Whether this specific entity read in a template has a fallback value."""
+        after = template[match.end() : next_start]
+        # Stop at the end of the current Jinja expression.
+        expr_end = min(
+            (i for token in ("}}", "%}", "\n") if (i := after.find(token)) != -1),
+            default=len(after),
+        )
+        tail = after[:expr_end]
+        if _PIPE_FALLBACK.search(tail):
+            return True
+        before = template[: match.start()]
+        if _FUNC_WRAPPER.search(before):
+            # Wrapped like float(states('sensor.x'), 0) vs float(states('sensor.x')).
+            # Skip past the closing ')' of the inner helper call, if any.
+            rest = tail
+            if match.group(1) is not None and (close := rest.find(")")) != -1:
+                rest = rest[close + 1 :]
+            if (outer := rest.find(")")) != -1 and "," in rest[:outer]:
+                return True
+        return False
+
     def _add_template(self, template: str, part: Part, deps: list[Dependency]) -> None:
         """Entities a template reads; it cannot be rendered without its variables."""
-        substitute = bool(_FALLBACK.search(template))
-        for match in _TEMPLATE_REFS.finditer(template):
+        matches = list(_TEMPLATE_REFS.finditer(template))
+        for idx, match in enumerate(matches):
             entity_id = match.group(1) or match.group(2)
             reach, reason, entry_id = self.entity_reach(entity_id)
-            if reach not in _NEEDS_INTERNET:
+            if reach not in (*_NEEDS_INTERNET, Reach.UNKNOWN):
                 continue
+            next_start = (
+                matches[idx + 1].start() if idx + 1 < len(matches) else len(template)
+            )
+            substitute = reach in _NEEDS_INTERNET and self._has_fallback(
+                template, match, next_start
+            )
             if substitute:
                 reason = "template_substitute"
+            integration = None if entry_id else self.integration_of(entity_id)
             deps.append(
                 Dependency(
                     part,
@@ -478,24 +603,45 @@ class Analyzer:
                     reach,
                     reason,
                     entry_id,
+                    integration=integration,
                     substitute=substitute,
                 )
             )
 
     def _add_entity(
-        self, entity_id: str, part: Part, deps: list[Dependency], scripts: set[str]
+        self,
+        entity_id: str,
+        part: Part,
+        deps: list[Dependency],
+        scripts: set[str],
+        step_action: str | None = None,
     ) -> None:
         if "." not in entity_id:
             return
+        if (
+            part is Part.ACTION
+            and entity_id.startswith("script.")
+            and step_action != "script.turn_off"
+        ):
+            self._follow_script(entity_id, part, deps, scripts)
+            return
         reach, reason, entry_id = self.entity_reach(entity_id)
         integration = None if entry_id else self.integration_of(entity_id)
+        notification = (
+            part is Part.ACTION and split_entity_id(entity_id)[0] in _NOTIFY_DOMAINS
+        )
         deps.append(
             Dependency(
-                part, "entity", entity_id, reach, reason, entry_id, False, integration
+                part,
+                "entity",
+                entity_id,
+                reach,
+                reason,
+                entry_id,
+                notification,
+                integration,
             )
         )
-        if entity_id.startswith("script."):
-            self._follow_script(entity_id, part, deps, scripts)
 
     def _add_action(
         self,
@@ -526,7 +672,12 @@ class Analyzer:
             self._walk(script.raw_config.get("sequence", []), part, deps, scripts)
 
 
-def judge(deps: list[Dependency]) -> tuple[Verdict, bool]:
+def judge(
+    deps: list[Dependency],
+    *,
+    local_trigger: bool = False,
+    local_action: bool = False,
+) -> tuple[Verdict, bool]:
     """Combine the dependencies of one automation into a verdict."""
     # A substitute keeps the automation running, just on a wrong value.
     hard = [d for d in deps if not d.substitute and not d.alternative]
@@ -539,12 +690,12 @@ def judge(deps: list[Dependency]) -> tuple[Verdict, bool]:
     )
 
     # Triggers are alternatives: the automation is only lost when every one of them is.
-    if triggers and all(d.reach is Reach.CLOUD for d in triggers):
+    if triggers and not local_trigger and all(d.reach is Reach.CLOUD for d in triggers):
         return Verdict.FAILS, False
     # An unavailable entity in a condition usually blocks the run.
     if any(d.reach is Reach.CLOUD for d in conditions):
         return Verdict.FAILS, False
-    if actions and all(d.reach is Reach.CLOUD for d in actions):
+    if actions and not local_action and all(d.reach is Reach.CLOUD for d in actions):
         return Verdict.FAILS, only_notifications
     if affected:
         return Verdict.DEGRADED, only_notifications
@@ -573,17 +724,23 @@ async def async_build_analyzer(hass: HomeAssistant) -> Analyzer:
     )
 
 
-async def async_analyze_automations(hass: HomeAssistant) -> list[AutomationReport]:
+async def async_analyze_automations(
+    hass: HomeAssistant, analyzer: Analyzer | None = None
+) -> list[AutomationReport]:
     """Analyze every automation of this instance."""
     if AUTOMATIONS not in hass.data:
         return []
     settings = async_get_settings(hass)
-    analyzer = await async_build_analyzer(hass)
+    analyzer = analyzer or await async_build_analyzer(hass)
 
     reports = []
     for automation in hass.data[AUTOMATIONS].entities:
-        deps = analyzer.walk_config(automation.raw_config or {})
-        verdict, only_notifications = judge(deps)
+        deps, local_trigger, local_action = analyzer.walk_config_details(
+            automation.raw_config or {}
+        )
+        verdict, only_notifications = judge(
+            deps, local_trigger=local_trigger, local_action=local_action
+        )
         state = hass.states.get(automation.entity_id)
         reports.append(
             AutomationReport(
