@@ -1,5 +1,5 @@
 # The test package patches habluetooth.util.recover_adapter, which version 10 removed.
 habluetooth<10
-home-assistant-frontend==20261125.5
+home-assistant-frontend==20261125.6
 pytest-homeassistant-custom-component==0.13.375
 ruff==0.17.6
