@@ -6,6 +6,9 @@
     "recorder",
     "script"
   ],
+  "categories": [
+    "helpers"
+  ],
   "codeowners": [
     "@Schnuecks"
   ],
